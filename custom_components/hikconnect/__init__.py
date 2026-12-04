@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from datetime import timedelta
@@ -6,14 +7,17 @@ import aiohttp
 from hikconnect.api import HikConnect
 from hikconnect.exceptions import HikConnectError, LoginError
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import device_registry
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 import voluptuous as vol
 import homeassistant.helpers.config_validation as cv
 
-from .const import DEFAULT_SCAN_INTERVAL_MINUTES, DOMAIN, MANUFACTURER, PLATFORMS
+from .const import DEFAULT_SCAN_INTERVAL_MINUTES, DEFAULT_USE_PUSH, DOMAIN, MANUFACTURER, PLATFORMS
+from .coordinator import AlarmCoordinator, RelayCoordinator
+from .push import SIGNAL_PUSH, async_start_push
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -173,10 +177,43 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         if not any(ident in expected_identifiers for ident in ha_device.identifiers):
             dr.async_remove_device(ha_device.id)
 
+    relay_coordinators = [
+        RelayCoordinator(hass, entry, api, device)
+        for device in coordinator.data
+        if device["is_intercom"] and device["relays"]
+    ]
+    alarm_coordinators = [
+        AlarmCoordinator(hass, entry, api, device)
+        for device in coordinator.data
+        if device["is_intercom"]
+    ]
+    # a failure must not block the rest of the integration
+    await asyncio.gather(*(c.async_refresh() for c in relay_coordinators + alarm_coordinators))
+
+    push = push_task = None
+    if entry.options.get("use_push", DEFAULT_USE_PUSH):
+        push, push_task = await async_start_push(hass, entry, api)
+
+        @callback
+        def refresh_on_push(event: dict) -> None:
+            """Messages which tell that polled data changed, the indoor station has none."""
+            if event["type"] == "offline":
+                hass.async_create_task(coordinator.async_request_refresh())
+            elif event["type"] in ("alarm", "status"):
+                for c in relay_coordinators + alarm_coordinators:
+                    if c.serial == event["serial"]:
+                        hass.async_create_task(c.async_request_refresh())
+
+        entry.async_on_unload(async_dispatcher_connect(hass, SIGNAL_PUSH, refresh_on_push))
+
     # TODO handle multiple instances of the same integration
     hass.data[DOMAIN] = {
         "api": api,
         "coordinator": coordinator,
+        "relay_coordinators": relay_coordinators,
+        "alarm_coordinators": alarm_coordinators,
+        "push": push,
+        "push_task": push_task,
     }
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
@@ -365,5 +402,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
         hass.services.async_remove(DOMAIN, "get_area_details")
         hass.services.async_remove(DOMAIN, "list_cameras")
         data = hass.data.pop(DOMAIN)
+        if data["push_task"]:
+            # before the API session closes under it
+            data["push_task"].cancel()
         await data["api"].close()
     return unload_ok

@@ -7,7 +7,13 @@ from hikconnect.exceptions import LoginError
 from homeassistant import config_entries, core
 from homeassistant.core import callback
 
-from .const import DEFAULT_CALL_STATUS_MODE, DEFAULT_SCAN_INTERVAL_MINUTES, DOMAIN
+from .const import (
+    DEFAULT_CALL_STATUS_MODE,
+    DEFAULT_INDOOR_STATION_SCAN_INTERVAL_SECONDS,
+    DEFAULT_USE_PUSH,
+    DEFAULT_SCAN_INTERVAL_MINUTES,
+    DOMAIN,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -100,6 +106,17 @@ class OptionsFlowHandler(config_entries.OptionsFlowWithReload):
                 vol.Required(
                     "call_status_mode", default=current_mode
                 ): vol.In(["callstate", "isapi"]),
+                vol.Required(
+                    "indoor_station_scan_interval_seconds",
+                    default=self.config_entry.options.get(
+                        "indoor_station_scan_interval_seconds",
+                        DEFAULT_INDOOR_STATION_SCAN_INTERVAL_SECONDS,
+                    ),
+                ): vol.All(int, vol.Range(min=10, max=3600)),
+                vol.Required(
+                    "use_push",
+                    default=self.config_entry.options.get("use_push", DEFAULT_USE_PUSH),
+                ): bool,
                 vol.Optional(
                     "verification_code",
                     description={

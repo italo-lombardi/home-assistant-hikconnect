@@ -57,14 +57,28 @@ async def _live_stream(serial, channel, main_stream=True, verification_code=None
             await asyncio.sleep(0.04)
 
 
+class FakePush:
+    """hikconnect.push.Push which is connected and delivers what a test sends."""
+
+    def __init__(self, on_message, state=None, on_state=None):
+        self.on_message = on_message
+        self.connected = asyncio.Event()
+        self.connected.set()
+
+    async def run(self):
+        """Returns at once, tests wait for background tasks."""
+
+
 def _api():
     api = MagicMock()
+    api.push = MagicMock(side_effect=FakePush)
     api.login = AsyncMock()
     api.is_refresh_login_needed.return_value = False
     api.get_devices = lambda: _agen([{
         "id": "DS-KV-1", "name": "Doorbell", "serial": "D1", "type": "DS-KV6113",
         "version": "V1", "locks": {1: 1}, "local_ip": None, "wan_ip": None,
         "is_online": True, "wifi_signal": None, "update_available": False, "is_encrypted": True, "talk": 1,
+        "relays": 0, "is_intercom": False,
     }])
     api.get_cameras = lambda serial: _agen([
         {"id": "cam1", "name": "Entrance", "channel_number": 1, "signal_status": 1, "is_shown": 1},
@@ -80,11 +94,11 @@ def _api():
     return api
 
 
-async def _setup(hass, api):
+async def _setup(hass, api, **options):
     entry = MockConfigEntry(
         domain=DOMAIN, version=2,
         data={"username": "u", "password": "p", "base_url": "https://api.hik-connect.com"},
-        options={"verification_code": "ABCDEF"},
+        options={"verification_code": "ABCDEF", **options},
     )
     entry.add_to_hass(hass)
     with patch("custom_components.hikconnect.HikConnect", return_value=api):

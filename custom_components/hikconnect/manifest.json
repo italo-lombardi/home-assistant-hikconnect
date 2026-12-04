@@ -14,14 +14,14 @@
 	],
 	"documentation": "https://github.com/tomasbedrich/home-assistant-hikconnect",
 	"integration_type": "hub",
-	"iot_class": "cloud_polling",
+	"iot_class": "cloud_push",
 	"issue_tracker": "https://github.com/tomasbedrich/home-assistant-hikconnect/issues",
 	"loggers": [
 		"custom_components.hikconnect",
 		"hikconnect"
 	],
 	"requirements": [
-		"hikconnect==3.3.0b3"
+		"hikconnect==3.5.0b3"
 	],
-	"version": "3.3.0b4+isapi"
+	"version": "3.5.0b3+isapi"
 }

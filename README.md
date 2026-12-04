@@ -11,8 +11,10 @@ A Home Assistant integration to communicate with Hikvision smart doorbells and N
 - Still image and live video of each camera channel via `camera` entities.
 - Unlock a lock connected to Hikvision outdoor station.
 - Report call status of an indoor station (idle, ringing, call in progress) + call source (number of building, floor, etc.).
+- Rings and alarms (motion, door open, ...) instantly as `event` entities, from the push messages of the cloud (experimental).
 - Answer, cancel, or hang up a call on an indoor station via `button` entities.
 - Arm, arm-silently, or disarm NVR alarm areas (camera groups) via `alarm_control_panel` entities.
+- Arm or disarm the alarm of an indoor station, change its scene and control its relays (experimental).
 - Diagnostic entities per device (online, update available, local IP, WAN IP, WiFi signal), disabled by default.
 
 Tested devices are listed in [COMPATIBILITY.md](COMPATIBILITY.md).
@@ -47,6 +49,7 @@ Options are in **Settings → Devices & Services → Hik-Connect → Configure**
 | Option | Description |
 |--------|-------------|
 | Scan interval (minutes) | How often device and area state is polled (default: 30, range: 5–1440). |
+| Use push messages | Get rings and alarms from the push messages of the cloud instead of polling the call status every 3 seconds (default: on). See [Push messages](#push-messages). |
 | Device verification code | Needed only for devices with **Image and Video Encryption** enabled. It is printed on the device label and used for both images and live video. One code is used for all devices of the account. |
 
 ## Cameras
@@ -55,7 +58,7 @@ Each visible camera channel gets a `camera` entity showing a still image. The im
 
 **Live video** is relayed from the Hik-Connect cloud (same as in the mobile app) and played by Home Assistant's built-in `stream` integration (part of `default_config`), no add-on needed. The cloud stream only runs while somebody watches. The cloud cuts streams after about 30 minutes, the integration reconnects automatically. The integration serves the video over RTSP on a random port of `127.0.0.1` to Home Assistant's built-in go2rtc and `stream` (RTSP is needed for two-way audio), so a go2rtc running elsewhere cannot use it.
 
-**Two-way audio** (experimental, Home Assistant 2026.11+): devices which support talking in the Hik-Connect app get the talk button on the live view. Enable **Settings → System → Labs → Two-way audio** and open Home Assistant over HTTPS (browsers allow the microphone only there). Your voice goes through the Hik-Connect cloud like in the app. Only devices taking G.711 audio work for now.
+**Two-way audio** (experimental, Home Assistant 2026.11+): devices which support talking in the Hik-Connect app get the talk button on the live view. Enable **Settings → System → Labs → Two-way audio** and open Home Assistant over HTTPS (browsers allow the microphone only there). Your voice goes through the Hik-Connect cloud like in the app. Only devices taking G.711 audio work for now. When a door station rings, just press the talk button, the integration answers and hangs up the call first (the door station accepts a talk only when idle).
 
 ## Alarm areas
 
@@ -70,6 +73,29 @@ Each NVR alarm area (group of cameras) is an `alarm_control_panel` entity:
 Use the standard `alarm_control_panel.alarm_disarm`, `alarm_arm_away` and `alarm_arm_home` actions. State is polled on the scan interval and refreshed right after arm/disarm.
 
 The integration also provides actions to create, update and delete areas. It is recommended to manage areas in the Hik-Connect app instead, see [docs/alarm-areas.md](docs/alarm-areas.md) for details and limitations.
+
+## Push messages
+
+Experimental. The integration connects to the push service of the Hik-Connect cloud like the mobile app does (the "LongLink", no Google services needed). Each device gets two `event` entities:
+
+- **Ring** fires when a call starts ringing. The call status sensor changes at the same moment and is polled only during a call.
+- **Alarm** fires for each alarm notification of the app. The event type is e.g. `motion`, `door_open`, `lock_open` or `other`, the attributes are the alarm code of the app (`alarm_type`), the channel and the notification text.
+
+If rings are missed, turn off **Use push messages** to go back to polling the call status. The alarm, scene and relays of indoor stations are still polled, the cloud sends no push message about them.
+
+## Indoor station alarm and relays
+
+Experimental, nobody has tried it on a real device yet. Entities appear only if the indoor station supports the feature. Their state is polled every 30 seconds, so it takes a while to see a change made on the indoor station itself.
+
+**Alarm** is an `alarm_control_panel` entity with `armed_away` and `disarmed` only. The alarm function has to be enabled on the indoor station and the arm/disarm password set there.
+
+**Scene** (Stay, Away, Sleep, Custom) is a `select` entity. It selects which zones are guarded when armed. Changing it does not arm or disarm, the same as in the Hik-Connect app.
+
+- **Home Assistant does not show a triggered alarm.** Keep using the Hik-Connect app for notifications.
+- Anyone who controls your Home Assistant can disarm the alarm, the password is not needed.
+- It has nothing to do with the NVR areas above.
+
+**Relays** are named the same as on the indoor station. A relay which stays on is a `switch`, a relay with a duration set turns itself off and is a `button`. After you change this on the indoor station, reload the integration and update your automations, the entity changes.
 
 ## Reporting problems
 
