@@ -6,6 +6,7 @@ import time
 
 import aiohttp
 from hikconnect.api import HikConnect
+from hikconnect.push import mask_serial
 from hikconnect.exceptions import HikConnectError
 from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.config_entries import ConfigEntry
@@ -16,6 +17,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import g711
+from .button import _call_target
 from .const import DOMAIN
 from .rtsp import RtspServer, parameter_sets
 
@@ -59,9 +61,16 @@ async def async_setup_entry(
     data = hass.data[DOMAIN]
     api, coordinator = data["api"], data["coordinator"]
     verification_code = entry.options.get("verification_code") or None
+    verification_codes = entry.options.get("verification_codes", {})
 
     new_entities = [
-        HikConnectCamera(api, entry.entry_id, device_info, camera_info, verification_code)
+        HikConnectCamera(
+            api,
+            entry.entry_id,
+            device_info,
+            camera_info,
+            verification_codes.get(device_info["serial"]) or verification_code,
+        )
         for device_info in coordinator.data
         for camera_info in device_info["cameras"]
         if camera_info["is_shown"]
@@ -136,7 +145,7 @@ class HikConnectCamera(Camera):
         _LOGGER.debug(
             "%s of %s (%s): support_talk %s",
             camera_info["name"],
-            device_info["serial"],
+            mask_serial(device_info["serial"]),
             device_info["type"],
             device_info.get("talk"),
         )
@@ -344,7 +353,7 @@ class HikConnectCamera(Camera):
         """Answer and hang up a ringing call, the door station accepts a talk only when idle."""
         serial = self._device_info["serial"]
         try:
-            status = (await self._api.get_call_status(serial))["status"]
+            status = (await self._call_status())["status"]
         except (HikConnectError, aiohttp.ClientError, TimeoutError) as exc:
             _LOGGER.debug("Call status of %s unknown, talking anyway: %r", self.name, exc)
             return
@@ -352,10 +361,10 @@ class HikConnectCamera(Camera):
             return
         _LOGGER.debug("%s is ringing, answering and hanging up before the talk", self.name)
         start = time.monotonic()
-        await self._api.answer_call(serial)
+        await self._api.answer_call(serial, **_call_target(self._device_info))
         await self._wait_for_call_status("call in progress")
         answered = time.monotonic()
-        await self._api.hangup_call(serial)
+        await self._api.hangup_call(serial, **_call_target(self._device_info))
         await self._wait_for_call_status("idle")
         _LOGGER.debug(
             "%s answered in %.1f s, idle %.1f s after hanging up",
@@ -364,9 +373,16 @@ class HikConnectCamera(Camera):
             time.monotonic() - answered,
         )
 
+    async def _call_status(self) -> dict:
+        return await self._api.get_call_status(
+            self._device_info["serial"],
+            isapi=self._device_info.get("isapi", False),
+            channel_number=self._camera_info["channel_number"],
+        )
+
     async def _wait_for_call_status(self, status: str) -> None:
         async with asyncio.timeout(CALL_STATE_TIMEOUT):
-            while (await self._api.get_call_status(self._device_info["serial"]))["status"] != status:
+            while (await self._call_status())["status"] != status:
                 await asyncio.sleep(CALL_STATE_POLL)
 
     async def _device_audio(self, session, convert) -> None:

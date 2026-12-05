@@ -1,11 +1,12 @@
 import asyncio
 import json
 import logging
-import time
 from datetime import timedelta
 
 import aiohttp
 from hikconnect.api import HikConnect
+from hikconnect.push import mask_serial
+from hikconnect.exceptions import HikConnectError
 from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
@@ -29,10 +30,6 @@ _LOGGER = logging.getLogger(__name__)
 SCAN_INTERVAL = timedelta(seconds=3)  # TODO make it configurable via UI?
 SCAN_INTERVAL_TIMEOUT = timedelta(seconds=2.8)
 RAISE_ON_ERRORS = False  # TODO make it configurable via UI?
-# keep polling after a call message, the call status of the cloud may change a bit later
-POLL_AFTER_PUSH = 60
-# a poll may not know about a call announced by the push yet
-TRUST_PUSH = 10
 
 
 def _patch_hikconnect_logger():
@@ -81,8 +78,7 @@ class _CallStatusSensorBase(SensorEntity):
         self._api = api
         self._device_info = device_info
         self._push = push
-        self._poll_until = 0.0
-        self._push_time = 0.0
+        self._pushed = False
         self._attr_available = False
 
     async def async_added_to_hass(self) -> None:
@@ -92,37 +88,50 @@ class _CallStatusSensorBase(SensorEntity):
     def _on_push(self, event: dict) -> None:
         if event["type"] != "call" or event["serial"] != self._device_info["serial"]:
             return
-        _LOGGER.debug("Call status of '%s' from push: %s", event["serial"], event["status"])
+        _LOGGER.debug("Call status of '%s' from push: %s", mask_serial(event["serial"]), event["status"])
         self._attr_native_value = event["status"]
         self._attr_available = True
-        self._push_time = time.monotonic()
-        self._poll_until = self._push_time + POLL_AFTER_PUSH
         self.async_write_ha_state()
-        # caller info and the following changes
-        self.async_schedule_update_ha_state(True)
+        # like doPreVideoIntercom of the app, the caller info is read on a ring only
+        if event["status"] == "ringing":
+            self.hass.async_create_task(self._read_caller_info())
+
+    async def _read_caller_info(self) -> None:
+        if res := await self._get_call_status():
+            self._attr_extra_state_attributes = res["info"]
+            self.async_write_ha_state()
 
     async def async_update(self) -> None:
-        idle = self._attr_available and self.native_value == "idle"
-        if self._push and self._push.connected.is_set() and idle and time.monotonic() > self._poll_until:
-            return  # the push tells when a call starts
-        get_call_status_coro = self._api.get_call_status(self._device_info["serial"])
-        try:
-            res = await asyncio.wait_for(get_call_status_coro, SCAN_INTERVAL_TIMEOUT.seconds)
-            lagging = res["status"] == "idle" and time.monotonic() - self._push_time < TRUST_PUSH
-            if lagging:
-                _LOGGER.debug("Call status poll says idle, keeping '%s' from push", self.native_value)
-            else:
-                self._attr_native_value = res["status"]
+        if self._pushed:
+            return  # polling is only a fallback until the push connects
+        res = await self._get_call_status()
+        if res:
+            self._attr_native_value = res["status"]
             self._attr_extra_state_attributes = res["info"]
-            self._attr_available = True
-        except (asyncio.TimeoutError, aiohttp.ClientError, KeyError, json.decoder.JSONDecodeError):
+            if self._push and self._push.connected.is_set():
+                _LOGGER.debug("Push connected, stopping to poll the call status")
+                self._pushed = True
+        self._attr_available = bool(res)
+
+    async def _get_call_status(self) -> dict | None:
+        get_call_status_coro = self._api.get_call_status(
+            self._device_info["serial"], isapi=self._device_info.get("isapi", False)
+        )
+        try:
+            return await asyncio.wait_for(get_call_status_coro, SCAN_INTERVAL_TIMEOUT.seconds)
+        except (
+            asyncio.TimeoutError,
+            aiohttp.ClientError,
+            HikConnectError,
+            KeyError,
+            json.decoder.JSONDecodeError,
+        ):
             if RAISE_ON_ERRORS:
                 _LOGGER.exception("Update of call status failed")
                 raise
-            else:
-                # don't raise by default because hikconnect API errors are
-                # so frequent, that they can spam logs A LOT
-                self._attr_available = False
+            # don't raise by default because hikconnect API errors are
+            # so frequent, that they can spam logs A LOT
+            return None
 
     @property
     def name(self):
