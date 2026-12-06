@@ -1,7 +1,6 @@
 from datetime import timedelta
 from unittest.mock import AsyncMock
 
-import pytest
 from hikconnect.exceptions import HikConnectError
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
@@ -13,11 +12,6 @@ from test_indoor_station import FakeStation
 CALL = "sensor.doorbell_call_status"
 RING = "event.doorbell_ring"
 ALARM = "event.doorbell_alarm"
-
-
-@pytest.fixture(autouse=True)
-def auto_enable_custom_integrations(enable_custom_integrations):
-    yield
 
 
 async def _tick(hass, seconds):
@@ -137,6 +131,62 @@ async def test_polling_without_push(hass: HomeAssistant):
     polls = api.get_call_status.await_count
     await _tick(hass, 4)
     assert api.get_call_status.await_count > polls
+
+
+async def _press(hass, button):
+    await hass.services.async_call(
+        "button", "press", {"entity_id": f"button.doorbell_{button}_call"}, blocking=True
+    )
+
+
+async def test_answered_call_is_polled_until_its_end(hass: HomeAssistant):
+    api = _api()
+    api.hangup_call = AsyncMock()
+    await _setup(hass, api)
+    _send(api, "3,3,2026-01-01 10:00:00,D1,1")
+    _send(api, "3,21,2026-01-01 10:00:05,D1,1")
+    await hass.async_block_till_done()
+    assert hass.states.get(CALL).state == "call in progress"
+
+    # no push ends an answered call; a device can still report the ring, issue #86
+    api.get_call_status.return_value = {"status": "ringing", "info": {}}
+    polls = api.get_call_status.await_count
+    await _tick(hass, 4)
+    assert api.get_call_status.await_count > polls
+    assert hass.states.get(CALL).state == "call in progress"
+    api.get_call_status.return_value = {"status": "idle", "info": {}}
+    await _tick(hass, 4)
+    assert hass.states.get(CALL).state == "idle"
+    polls = api.get_call_status.await_count
+    await _tick(hass, 10)
+    assert api.get_call_status.await_count == polls, "back to the push only"
+
+    # a call Home Assistant hangs up is idle at once
+    api.get_call_status.return_value = {"status": "ringing", "info": {"building_number": 1}}
+    _send(api, "3,3,2026-01-01 10:01:00,D1,1")
+    _send(api, "3,21,2026-01-01 10:01:05,D1,1")
+    await hass.async_block_till_done()
+    assert hass.states.get(CALL).attributes["building_number"] == 1
+    await _press(hass, "hangup")
+    assert hass.states.get(CALL).state == "idle"
+    assert "building_number" not in hass.states.get(CALL).attributes
+
+
+async def test_push_during_poll(hass: HomeAssistant):
+    api = _api()
+    await _setup(hass, api)
+
+    async def slow_idle(*args, **kwargs):
+        api.get_call_status.side_effect = None
+        _send(api, "3,3,2026-01-01 10:00:00,D1,1")
+        return {"status": "idle", "info": {}}
+
+    entity = hass.data["sensor"].get_entity(CALL)
+    entity._pushed = False
+    api.get_call_status.side_effect = slow_idle
+    await entity.async_update()
+    assert entity.native_value == "ringing"
+    await hass.async_block_till_done()
 
 
 async def test_ring_after_missed_end(hass: HomeAssistant, monkeypatch):

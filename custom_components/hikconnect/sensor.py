@@ -5,7 +5,7 @@ from datetime import timedelta
 
 import aiohttp
 from hikconnect.api import HikConnect
-from hikconnect.push import mask_serial
+from hikconnect.redact import mask_serial
 from hikconnect.exceptions import HikConnectError
 from homeassistant.components.sensor import (
     SensorEntity,
@@ -21,15 +21,15 @@ from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
 )
+from .button import call_target
 from .const import DEFAULT_CALL_STATUS_MODE, CALL_STATUS_MODE_ISAPI, DOMAIN
 from .isapi import isapi_call_status
-from .push import SIGNAL_PUSH
+from .push import SIGNAL_CALL_ENDED, SIGNAL_PUSH
 
 _LOGGER = logging.getLogger(__name__)
 
 SCAN_INTERVAL = timedelta(seconds=3)  # TODO make it configurable via UI?
 SCAN_INTERVAL_TIMEOUT = timedelta(seconds=2.8)
-RAISE_ON_ERRORS = False  # TODO make it configurable via UI?
 
 
 def _patch_hikconnect_logger():
@@ -83,28 +83,55 @@ class _CallStatusSensorBase(SensorEntity):
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(async_dispatcher_connect(self.hass, SIGNAL_PUSH, self._on_push))
+        self.async_on_remove(async_dispatcher_connect(self.hass, SIGNAL_CALL_ENDED, self._on_call_ended))
+
+    @callback
+    def _on_call_ended(self, serial: str) -> None:
+        # no push ends a call this client ended; a poll would see it
+        if serial == self._device_info["serial"] and self._pushed:
+            self._idle()
+
+    @callback
+    def _idle(self) -> None:
+        self._attr_native_value = "idle"
+        self._attr_extra_state_attributes = {}
+        self.async_write_ha_state()
 
     @callback
     def _on_push(self, event: dict) -> None:
         if event["type"] != "call" or event["serial"] != self._device_info["serial"]:
             return
         _LOGGER.debug("Call status of '%s' from push: %s", mask_serial(event["serial"]), event["status"])
-        self._attr_native_value = event["status"]
+        self._pushed = True  # a push for the device, no poll is needed any more
         self._attr_available = True
+        if event["status"] == "idle":
+            self._idle()
+            return
+        self._attr_native_value = event["status"]
         self.async_write_ha_state()
-        # like doPreVideoIntercom of the app, the caller info is read on a ring only
+        # like RingLivePlayActivity of the app, the caller info is read once per ring
         if event["status"] == "ringing":
             self.hass.async_create_task(self._read_caller_info())
 
     async def _read_caller_info(self) -> None:
-        if res := await self._get_call_status():
+        res = await self._get_call_status()
+        if res and self.native_value != "idle":  # the call can end meanwhile
             self._attr_extra_state_attributes = res["info"]
             self.async_write_ha_state()
 
     async def async_update(self) -> None:
         if self._pushed:
-            return  # polling is only a fallback until the push connects
+            # polling is only a fallback until the push connects, and for the end
+            # of an answered call, no push tells it
+            if self.native_value == "call in progress":
+                res = await self._get_call_status()
+                if res and res["status"] == "idle" and self.native_value == "call in progress":
+                    _LOGGER.debug("Call of '%s' ended", mask_serial(self._device_info["serial"]))
+                    self._idle()
+            return
         res = await self._get_call_status()
+        if self._pushed:
+            return  # a push came during the poll, it is newer
         if res:
             self._attr_native_value = res["status"]
             self._attr_extra_state_attributes = res["info"]
@@ -115,7 +142,7 @@ class _CallStatusSensorBase(SensorEntity):
 
     async def _get_call_status(self) -> dict | None:
         get_call_status_coro = self._api.get_call_status(
-            self._device_info["serial"], isapi=self._device_info.get("isapi", False)
+            self._device_info["serial"], **call_target(self._device_info)
         )
         try:
             return await asyncio.wait_for(get_call_status_coro, SCAN_INTERVAL_TIMEOUT.seconds)
@@ -126,11 +153,7 @@ class _CallStatusSensorBase(SensorEntity):
             KeyError,
             json.decoder.JSONDecodeError,
         ):
-            if RAISE_ON_ERRORS:
-                _LOGGER.exception("Update of call status failed")
-                raise
-            # don't raise by default because hikconnect API errors are
-            # so frequent, that they can spam logs A LOT
+            # hikconnect API errors are so frequent, that they can spam logs A LOT
             return None
 
     @property
@@ -150,7 +173,6 @@ class _CallStatusSensorBase(SensorEntity):
 
     @property
     def icon(self):
-        # TODO fix duplication of constants?
         if self.native_value == "idle":
             return "mdi:phone-hangup"
         elif self.native_value == "ringing":
